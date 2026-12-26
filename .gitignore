@@ -1,0 +1,26 @@
+# Chrome extension private keys & packaged builds
+*.pem
+*.crx
+*.zip
+*.rar
+*.7z
+
+# Environment & local secrets
+.env
+.env.*
+cookies.txt
+*cookies*.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
+
+# Dependencies & temp artifacts
+node_modules/
+dist/
+build/
+tmp/

@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Social Image Downloader",
+  "version": "2.2.0",
+  "description": "精选下载 X(Twitter) 和 Instagram 原图视频，支持自定义分类目录、去重记录与本地图库相似整理",
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "action": {
+    "default_icon": "icon.png",
+    "default_title": "Social Image Downloader"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "downloads",
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://twitter.com/*",
+    "https://x.com/*",
+    "https://mobile.twitter.com/*",
+    "https://mobile.x.com/*",
+    "https://*.twitter.com/*",
+    "https://pbs.twimg.com/*",
+    "https://video.twimg.com/*",
+    "https://api.fxtwitter.com/*",
+    "https://api.vxtwitter.com/*",
+    "https://www.instagram.com/*",
+    "https://instagram.com/*",
+    "https://*.cdninstagram.com/*",
+    "https://*.fbcdn.net/*"
+  ]
+}

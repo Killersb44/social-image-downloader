@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>图库整理 · 重复检索与相似排序</title>
+  <link rel="stylesheet" href="organizer.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1>图库整理 · 重复检索与相似排序</h1>
+          <p class="subtitle">100% 本地离线计算（SHA-256 + 2D-DCT 频域 + dHash + 色彩特征），无需联网</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="chk-label" title="开启后会递归扫描所选目录下的所有分类子文件夹">
+          <input type="checkbox" id="recursiveChk" checked />
+          <span>包含子文件夹</span>
+        </label>
+        <button id="pickDirBtn" class="btn-primary">选择文件夹</button>
+        <button id="rescanBtn" class="btn-ghost hidden">重新扫描</button>
+      </div>
+    </header>
+
+    <!-- 扫描进度条 -->
+    <div id="progressBarWrap" class="progress-wrap hidden">
+      <div class="progress-top">
+        <span id="progressText">正在扫描文件夹...</span>
+        <span id="progressCount">0 / 0</span>
+      </div>
+      <div class="progress-track">
+        <div id="progressFill" class="progress-fill"></div>
+      </div>
+    </div>
+
+    <!-- 状态提示条 -->
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <!-- 主控栏（扫描完成后显示） -->
+    <section id="controlsBar" class="controls-bar hidden">
+      <div class="controls-row">
+        <div class="view-tabs" role="tablist">
+          <button id="tabGroupsBtn" class="tab-btn active" role="tab">
+            重复与相似分组 <span id="tabGroupsCount" class="tab-badge">0</span>
+          </button>
+          <button id="tabOrderBtn" class="tab-btn" role="tab">
+            全图相似排序流 <span id="tabOrderCount" class="tab-badge">0</span>
+          </button>
+        </div>
+
+        <div class="threshold-box">
+          <span class="ctrl-label">相似阈值</span>
+          <div class="preset-group">
+            <button type="button" class="preset-btn" data-th="100">仅相同</button>
+            <button type="button" class="preset-btn" data-th="90">严格 90%</button>
+            <button type="button" class="preset-btn active" data-th="84">标准 84%</button>
+            <button type="button" class="preset-btn" data-th="76">宽松 76%</button>
+          </div>
+          <input type="range" id="thresholdSlider" min="65" max="100" value="84" />
+          <span id="thresholdValue" class="th-val">84%</span>
+        </div>
+      </div>
+
+      <div class="controls-row controls-row-bottom">
+        <div id="statsSummary" class="stats-summary"></div>
+
+        <div class="action-buttons">
+          <button id="selectLowQualBtn" class="btn-ghost btn-sm" title="每组保留分辨率最高/文件最大的那张，自动选中其余重复项">
+            一键选中低画质重复项
+          </button>
+          <button id="clearSelectionBtn" class="btn-ghost btn-sm hidden">取消选中</button>
+          <button id="quarantineBtn" class="btn-warn btn-sm hidden" title="安全移动到根目录下的「_重复待删」文件夹，随时可找回">
+            移入「_重复待删」(<span id="quarantineCount">0</span>)
+          </button>
+          <button id="deleteSelectedBtn" class="btn-danger btn-sm hidden">
+            永久删除 (<span id="deleteCount">0</span>)
+          </button>
+
+          <span class="divider" aria-hidden="true"></span>
+
+          <button id="applySortBtn" class="btn-accent btn-sm" title="按当前视觉相似顺序给各目录内图片加上 S001_01_ 前缀，让 Windows 文件夹里相似图片直接挨在一起">
+            将相似排序写入文件夹
+          </button>
+          <button id="undoRenameBtn" class="btn-ghost btn-sm hidden">撤销上次重命名</button>
+          <button id="stripPrefixBtn" class="btn-ghost btn-sm" title="清除所有 S001_01_ 排序前缀，恢复原文件名">
+            清除排序前缀
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 主内容区 -->
+    <main class="content">
+      <div id="welcomeState" class="welcome">
+        <div class="welcome-card">
+          <div class="welcome-icon" aria-hidden="true">&#128193;</div>
+          <h2>选择你的图片文件夹开始检索与排序</h2>
+          <p>
+            建议选择浏览器下载目录里的 <code>SocialImages</code>（或其下任意分类子目录）。
+          </p>
+          <ul class="welcome-features">
+            <li><strong>重复与相似检索</strong>：同时找出字节完全相同的图，以及连拍、重压缩、微裁剪的视觉相似图，自动推荐保留最高清的一张。</li>
+            <li><strong>相似图排到一起</strong>：把视觉最接近的图片连成相似序列，支持一键写入 <code>S001_01_</code> 前缀，在 Windows 文件夹里按名称排序时相似图自动挨在一起。</li>
+            <li><strong>安全可控</strong>：重复项优先移入 <code>_重复待删</code> 文件夹，排序重命名支持一键撤销和清除前缀恢复原名。</li>
+          </ul>
+          <button id="welcomePickBtn" class="btn-primary btn-lg">立即选择文件夹</button>
+        </div>
+      </div>
+
+      <!-- 视图 1：重复与相似分组 -->
+      <section id="groupsView" class="groups-view hidden"></section>
+
+      <!-- 视图 2：全图相似排序流 -->
+      <section id="orderView" class="order-view hidden"></section>
+    </main>
+  </div>
+
+  <!-- 大图预览弹窗 -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <span id="modalTitle" class="modal-title"></span>
+      <span id="modalMeta" class="modal-meta"></span>
+      <button id="modalSelectBtn" class="btn-ghost btn-sm">选中待清理</button>
+      <button id="modalCloseBtn" class="btn-icon-only" title="关闭 (Esc)">&#10005;</button>
+    </div>
+    <div class="modal-body">
+      <button id="modalPrevBtn" class="modal-nav modal-prev" title="上一张 (←)">&#8249;</button>
+      <img id="modalImg" alt="原图预览" />
+      <button id="modalNextBtn" class="modal-nav modal-next" title="下一张 (→)">&#8250;</button>
+    </div>
+  </div>
+
+  <script type="module" src="organizer.js"></script>
+</body>
+</html>
