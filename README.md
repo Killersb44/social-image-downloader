@@ -29,13 +29,17 @@
 
 ## 安装方法（Chrome / Edge）
 
-1. 克隆或下载本仓库到本地：
-   ```bash
-   git clone https://github.com/Killersb44/social-image-downloader.git
-   ```
+### 方式一：从 Releases 下载压缩包（推荐）
+1. 前往 [Releases 页面](https://github.com/Killersb44/social-image-downloader/releases/latest) 下载最新的 `social-image-downloader-v*.zip` 并解压到本地目录（例如 `D:\plugins\social-image-downloader`）。
 2. 在浏览器地址栏打开 `chrome://extensions/`（Edge 为 `edge://extensions/`）。
 3. 开启右上角 **「开发者模式」**。
-4. 点击 **「加载已解压的扩展程序」**，选择本项目根目录即可。
+4. 点击 **「加载已解压的扩展程序」**，选择解压后的 `social-image-downloader` 目录即可。
+
+### 方式二：克隆源码
+```bash
+git clone https://github.com/Killersb44/social-image-downloader.git
+```
+然后同样在浏览器扩展页开启「开发者模式」并加载项目目录。
 
 ---
 
