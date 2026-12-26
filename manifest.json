@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Social Image Downloader",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "精选下载 X(Twitter) 和 Instagram 原图视频，支持自定义分类目录、去重记录与本地图库相似整理",
   "icons": {
     "16": "icon.png",
@@ -26,7 +26,6 @@
     "https://x.com/*",
     "https://mobile.twitter.com/*",
     "https://mobile.x.com/*",
-    "https://*.twitter.com/*",
     "https://pbs.twimg.com/*",
     "https://video.twimg.com/*",
     "https://api.fxtwitter.com/*",

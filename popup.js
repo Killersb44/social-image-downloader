@@ -67,6 +67,48 @@ const lbDownloadOneLabel = document.getElementById('lbDownloadOneLabel');
 
 const FALLBACK_DEFAULT_CATEGORIES = ['精选', '人像', '风景', '其他'];
 const CAT_COLORS = ['#ff7eb6', '#66c2ff', '#f0b44c', '#5ee2a5', '#b794ff', '#ff9e7d'];
+const ALLOWED_POST_HOSTS = new Set([
+  'x.com',
+  'www.x.com',
+  'mobile.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+  'instagram.com',
+  'www.instagram.com',
+]);
+
+function isSafePostUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    return ALLOWED_POST_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isSafeMediaUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h === 'pbs.twimg.com' ||
+      h === 'video.twimg.com' ||
+      h === 'cdninstagram.com' ||
+      h.endsWith('.cdninstagram.com') ||
+      h === 'fbcdn.net' ||
+      h.endsWith('.fbcdn.net')
+    );
+  } catch {
+    return false;
+  }
+}
 
 // === App State ===
 let folderSettings = {
@@ -323,7 +365,8 @@ function createCardElement(item) {
   mediaBox.className = 'img-media-box';
 
   const isVideo = item.type === 'video';
-  const thumbUrl = isVideo ? item.thumbnail : (item.previewUrl || item.url);
+  const rawThumb = isVideo ? item.thumbnail : (item.previewUrl || item.url);
+  const thumbUrl = isSafeMediaUrl(rawThumb) ? rawThumb : null;
 
   if (thumbUrl) {
     const img = document.createElement('img');
@@ -332,7 +375,7 @@ function createCardElement(item) {
     img.decoding = 'async';
     img.referrerPolicy = 'no-referrer';
     img.addEventListener('error', () => {
-      if (!isVideo && img.src !== item.url) {
+      if (!isVideo && img.src !== item.url && isSafeMediaUrl(item.url)) {
         img.src = item.url;
         return;
       }
@@ -652,11 +695,15 @@ function renderLightboxSlide() {
   syncLightboxMeta();
 
   if (item.type === 'video') {
+    if (!isSafeMediaUrl(item.url)) {
+      lbMediaContainer.replaceChildren(createPlaceholder('媒体链接未通过安全域名校验', true));
+      return;
+    }
     const video = document.createElement('video');
     video.controls = true;
     video.playsInline = true;
     video.preload = 'metadata';
-    if (item.thumbnail) video.poster = item.thumbnail;
+    if (isSafeMediaUrl(item.thumbnail)) video.poster = item.thumbnail;
     video.addEventListener('error', () => {
       lbMediaContainer.replaceChildren(
         createPlaceholder('视频无法在此直接播放，仍可点击下方单独下载', true)
@@ -665,6 +712,10 @@ function renderLightboxSlide() {
     video.src = item.url;
     lbMediaContainer.appendChild(video);
   } else {
+    if (!isSafeMediaUrl(item.url)) {
+      lbMediaContainer.replaceChildren(createPlaceholder('媒体链接未通过安全域名校验', false));
+      return;
+    }
     const loadingSpin = document.createElement('span');
     loadingSpin.className = 'spinner';
     lbMediaContainer.appendChild(loadingSpin);
@@ -761,7 +812,8 @@ function renderHistoryList() {
     const ops = document.createElement('div');
     ops.className = 'history-ops';
 
-    if (entry.postUrl) {
+    const safeUrl = isSafePostUrl(entry.postUrl) ? entry.postUrl : '';
+    if (safeUrl) {
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'btn-icon-only btn-xs';
@@ -769,7 +821,9 @@ function renderHistoryList() {
       openBtn.textContent = '↗';
       openBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        chrome.tabs.create({ url: entry.postUrl });
+        if (isSafePostUrl(safeUrl)) {
+          chrome.tabs.create({ url: safeUrl });
+        }
       });
       ops.appendChild(openBtn);
     }
@@ -788,9 +842,9 @@ function renderHistoryList() {
     row.appendChild(ops);
 
     row.addEventListener('click', () => {
-      if (!entry.postUrl) return;
+      if (!safeUrl) return;
       closeHistoryDrawer();
-      urlInput.value = entry.postUrl;
+      urlInput.value = safeUrl;
       clearBtn.classList.remove('hidden');
       renderTabHint();
       handleFetch();

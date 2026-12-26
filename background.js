@@ -3,6 +3,10 @@ import {
   isSupported,
   sanitizeFilenamePart,
   sanitizeCategoryName,
+  isAllowedMediaUrl,
+  isAllowedMediaExtension,
+  isAllowedPostUrl,
+  MAX_MEDIA_PER_POST,
 } from './platforms.js';
 
 const SESSION_WINDOW_KEY = 'popupWindowId';
@@ -64,14 +68,12 @@ async function readFolderSettings() {
   try {
     const res = await chrome.storage.local.get([FOLDER_SETTINGS_KEY, LEGACY_AI_SETTINGS_KEY]);
     if (res[FOLDER_SETTINGS_KEY]) {
-      // 如残留旧版 AI 配置（含 API Key），顺手清除
       if (res[LEGACY_AI_SETTINGS_KEY]) {
         chrome.storage.local.remove(LEGACY_AI_SETTINGS_KEY).catch(() => {});
       }
       return normalizeFolderSettings(res[FOLDER_SETTINGS_KEY]);
     }
 
-    // 平滑迁移旧版分类列表与目录模式，并清除旧版 API Key
     if (res[LEGACY_AI_SETTINGS_KEY]) {
       const migrated = normalizeFolderSettings(res[LEGACY_AI_SETTINGS_KEY]);
       await chrome.storage.local.set({ [FOLDER_SETTINGS_KEY]: migrated });
@@ -115,19 +117,21 @@ async function setStoredWindowId(windowId) {
 
 async function setLastActivePostUrl(url) {
   try {
-    if (url && isSupported(url)) {
+    if (url && isAllowedPostUrl(url) && isSupported(url)) {
       await chrome.storage.session.set({ [SESSION_ACTIVE_URL_KEY]: url });
     }
   } catch { /* ignore */ }
 }
 
+/**
+ * 仅查看最近聚焦的单个普通窗口的活动标签页（不遍历后台全部窗口）
+ */
 async function findActivePostUrl() {
   try {
-    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
-    windows.sort((a, b) => Number(b.focused) - Number(a.focused));
-    for (const win of windows) {
-      const activeTab = (win.tabs || []).find((t) => t.active);
-      if (activeTab?.url && isSupported(activeTab.url)) {
+    if (typeof chrome.windows.getLastFocused === 'function') {
+      const win = await chrome.windows.getLastFocused({ populate: true, windowTypes: ['normal'] });
+      const activeTab = (win?.tabs || []).find((t) => t.active);
+      if (activeTab?.url && isAllowedPostUrl(activeTab.url) && isSupported(activeTab.url)) {
         return activeTab.url;
       }
     }
@@ -136,7 +140,7 @@ async function findActivePostUrl() {
   try {
     const res = await chrome.storage.session.get(SESSION_ACTIVE_URL_KEY);
     const saved = res[SESSION_ACTIVE_URL_KEY];
-    if (saved && isSupported(saved)) return saved;
+    if (saved && isAllowedPostUrl(saved) && isSupported(saved)) return saved;
   } catch { /* ignore */ }
 
   return null;
@@ -159,7 +163,7 @@ async function openOrganizerTab() {
 }
 
 chrome.action.onClicked.addListener(async (tab) => {
-  const tabUrl = tab?.url && isSupported(tab.url) ? tab.url : null;
+  const tabUrl = tab?.url && isAllowedPostUrl(tab.url) && isSupported(tab.url) ? tab.url : null;
   if (tabUrl) {
     await setLastActivePostUrl(tabUrl);
   }
@@ -226,6 +230,7 @@ function recordDownloadedItem(postMeta, mediaKey, category = '') {
     if (!postMeta?.postKey || !mediaKey) return null;
     const list = await readHistoryList();
     const idx = list.findIndex((entry) => entry.postKey === postMeta.postKey);
+    const safePostUrl = isAllowedPostUrl(postMeta.postUrl) ? postMeta.postUrl : '';
 
     let entry;
     if (idx !== -1) {
@@ -236,7 +241,7 @@ function recordDownloadedItem(postMeta, mediaKey, category = '') {
         postKey: postMeta.postKey,
         provider: postMeta.provider,
         postId: postMeta.postId,
-        postUrl: postMeta.postUrl || '',
+        postUrl: safePostUrl,
         author: postMeta.author || '',
         totalCount: Number(postMeta.totalCount) || 0,
         downloadedKeys: [],
@@ -256,7 +261,7 @@ function recordDownloadedItem(postMeta, mediaKey, category = '') {
     }
     entry.downloadedAt = Date.now();
     if (postMeta.author) entry.author = postMeta.author;
-    if (postMeta.postUrl) entry.postUrl = postMeta.postUrl;
+    if (safePostUrl) entry.postUrl = safePostUrl;
     if (Number(postMeta.totalCount) > 0) {
       entry.totalCount = Math.max(entry.totalCount || 0, Number(postMeta.totalCount));
     }
@@ -354,9 +359,16 @@ function waitForDownloadCompletion(downloadId) {
   });
 }
 
+/**
+ * 校验并构建下载相对路径（强制限制为图片/视频白名单扩展名）
+ */
 export function buildDownloadRelativePath(item, dirMode = 'category') {
   const parts = String(item.filename || 'media.jpg').split('.');
-  const ext = parts.length > 1 ? sanitizeFilenamePart(parts.pop(), 'jpg') : 'jpg';
+  const rawExt = parts.length > 1 ? parts.pop().toLowerCase() : '';
+  if (!isAllowedMediaExtension(rawExt)) {
+    throw new Error(`不允许的文件扩展名: .${rawExt || '未知'}`);
+  }
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
   const stem = sanitizeFilenamePart(parts.join('.'), 'media');
   const safeCat = sanitizeCategoryName(item.category, '未分类');
 
@@ -369,7 +381,17 @@ export function buildDownloadRelativePath(item, dirMode = 'category') {
 }
 
 function startChromeDownload(item, dirMode) {
-  const fullPath = buildDownloadRelativePath(item, dirMode);
+  // 下载层二次强制校验媒体域名白名单与扩展名白名单
+  if (!isAllowedMediaUrl(item.url)) {
+    return Promise.reject(new Error('已拦截：媒体链接不在受信任的 X / Instagram 图床白名单内'));
+  }
+
+  let fullPath;
+  try {
+    fullPath = buildDownloadRelativePath(item, dirMode);
+  } catch (err) {
+    return Promise.reject(err);
+  }
 
   return new Promise((resolve, reject) => {
     chrome.downloads.download(
@@ -445,7 +467,12 @@ async function downloadAndTrackOne(item, postMeta, dirMode) {
 async function handleDownload(postMeta, items) {
   const settings = await readFolderSettings();
   const dirMode = settings.dirMode || 'category';
-  const queue = Array.isArray(items) ? [...items] : [];
+  const rawQueue = Array.isArray(items) ? items : [];
+  if (rawQueue.length > MAX_MEDIA_PER_POST) {
+    throw new Error(`单次下载数量超过上限（最多 ${MAX_MEDIA_PER_POST} 项）`);
+  }
+
+  const queue = [...rawQueue];
   const results = new Array(queue.length);
   let cursor = 0;
 

@@ -30,9 +30,79 @@
 
 const IG_APP_ID = '936619743392459';
 const IG_MAX_NODES = 80000;
-const KNOWN_MEDIA_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'avif', 'mp4', 'mov', 'webm']);
 
-// ==================== 通用工具 ====================
+export const MAX_API_JSON_BYTES = 2 * 1024 * 1024;   // 2 MiB
+export const MAX_IG_HTML_BYTES = 12 * 1024 * 1024;   // 12 MiB
+export const MAX_MEDIA_PER_POST = 50;
+
+export const ALLOWED_MEDIA_EXTS = new Set([
+  'jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'avif', 'mp4', 'mov', 'webm',
+]);
+
+const ALLOWED_POST_HOSTS = new Set([
+  'x.com',
+  'www.x.com',
+  'mobile.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+  'instagram.com',
+  'www.instagram.com',
+]);
+
+// ==================== 安全校验与通用工具 ====================
+
+function isTwitterMediaHost(host) {
+  return host === 'pbs.twimg.com' || host === 'video.twimg.com';
+}
+
+function isInstagramMediaHost(host) {
+  return (
+    host === 'cdninstagram.com' ||
+    host.endsWith('.cdninstagram.com') ||
+    host === 'fbcdn.net' ||
+    host.endsWith('.fbcdn.net')
+  );
+}
+
+/**
+ * 严格校验媒体直链（只允许受信任图床的 HTTPS 地址，拒绝凭据与非法协议）
+ * @param {string} rawUrl
+ * @param {'twitter'|'instagram'|null} provider
+ */
+export function isAllowedMediaUrl(rawUrl, provider = null) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    const host = u.hostname.toLowerCase();
+    if (provider === 'twitter') return isTwitterMediaHost(host);
+    if (provider === 'instagram') return isInstagramMediaHost(host);
+    return isTwitterMediaHost(host) || isInstagramMediaHost(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 严格校验帖子跳转链接（仅允许 X / Twitter / Instagram 官方域名 HTTPS）
+ */
+export function isAllowedPostUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    return ALLOWED_POST_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedMediaExtension(ext) {
+  return ALLOWED_MEDIA_EXTS.has(String(ext || '').toLowerCase());
+}
 
 async function fetchWithTimeout(url, opts = {}, ms = 20000) {
   const ctrl = new AbortController();
@@ -47,6 +117,58 @@ async function fetchWithTimeout(url, opts = {}, ms = 20000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 带字节上限读取响应文本，防止异常超大响应占满内存
+ */
+export async function readResponseTextWithLimit(resp, maxBytes) {
+  const contentLen = Number(resp.headers?.get?.('content-length'));
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`响应体过大（超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限）`);
+  }
+
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let total = 0;
+    let out = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          throw new Error(`响应体过大（超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限）`);
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  }
+
+  // 兼容无 ReadableStream 的测试桩
+  const text = typeof resp.text === 'function' ? await resp.text() : JSON.stringify(await resp.json());
+  if (text.length > maxBytes) {
+    throw new Error(`响应体过大（超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限）`);
+  }
+  return text;
+}
+
+async function readResponseJsonWithLimit(resp, maxBytes = MAX_API_JSON_BYTES) {
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const text = await readResponseTextWithLimit(resp, maxBytes);
+    return JSON.parse(text);
+  }
+  if (typeof resp.text === 'function') {
+    const text = await readResponseTextWithLimit(resp, maxBytes);
+    return JSON.parse(text);
+  }
+  return resp.json();
 }
 
 export function sanitizeFilenamePart(value, fallback = 'media') {
@@ -74,14 +196,14 @@ export function inferExtension(rawUrl, type = 'image') {
   try {
     const u = new URL(rawUrl);
     const fmt = (u.searchParams.get('format') || '').toLowerCase();
-    if (fmt && KNOWN_MEDIA_EXTS.has(fmt)) {
+    if (fmt && ALLOWED_MEDIA_EXTS.has(fmt)) {
       return fmt === 'jpeg' ? 'jpg' : fmt;
     }
     const cleanPath = u.pathname.replace(/:(?:thumb|small|medium|large|orig)$/i, '');
     const m = cleanPath.match(/\.([a-z0-9]{2,5})$/i);
     if (m) {
       const ext = m[1].toLowerCase();
-      if (KNOWN_MEDIA_EXTS.has(ext)) {
+      if (ALLOWED_MEDIA_EXTS.has(ext)) {
         return ext === 'jpeg' ? 'jpg' : ext;
       }
     }
@@ -178,10 +300,15 @@ export function toTwitterPreviewUrl(rawUrl) {
   return clean;
 }
 
+function buildCanonicalTweetUrl(author, tweetId) {
+  const safeHandle = String(author || '').replace(/[^a-zA-Z0-9_]/g, '');
+  return safeHandle ? `https://x.com/${safeHandle}/status/${tweetId}` : `https://x.com/i/status/${tweetId}`;
+}
+
 function pickBestTwitterVideo(videoObj) {
   if (Array.isArray(videoObj?.variants) && videoObj.variants.length > 0) {
     const mp4s = videoObj.variants.filter(
-      (v) => v?.url && (!v.content_type || v.content_type.includes('mp4'))
+      (v) => v?.url && (!v.content_type || v.content_type.includes('mp4')) && isAllowedMediaUrl(cleanMediaUrl(v.url), 'twitter')
     );
     if (mp4s.length > 0) {
       mp4s.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -197,25 +324,30 @@ function collectFxTweetMedia(tweet, targetList, seenKeys, isQuote = false) {
   const quoteId = isQuote ? String(tweet.id || '') : '';
 
   const addItem = (item) => {
+    if (targetList.length >= MAX_MEDIA_PER_POST) return;
     if (!item?.url) return;
     const isVideo = item.type === 'video' || item.type === 'gif';
     const finalUrl = isVideo ? cleanMediaUrl(pickBestTwitterVideo(item)) : toTwitterOrigUrl(item.url);
-    if (!finalUrl) return;
+    if (!isAllowedMediaUrl(finalUrl, 'twitter')) return;
 
     const mediaKey = buildMediaKey('twitter', finalUrl);
     if (seenKeys.has(mediaKey)) return;
     seenKeys.add(mediaKey);
 
-    const thumb = isVideo ? cleanMediaUrl(item.thumbnail_url || item.thumbnail || '') || null : null;
+    const rawThumb = isVideo ? cleanMediaUrl(item.thumbnail_url || item.thumbnail || '') : '';
+    const safeThumb = rawThumb && isAllowedMediaUrl(rawThumb, 'twitter') ? rawThumb : null;
+    const rawPreview = isVideo ? safeThumb : toTwitterPreviewUrl(item.url);
+    const safePreview = rawPreview && isAllowedMediaUrl(rawPreview, 'twitter') ? rawPreview : null;
+
     targetList.push({
       url: finalUrl,
-      previewUrl: isVideo ? thumb : toTwitterPreviewUrl(item.url),
+      previewUrl: safePreview,
       type: isVideo ? 'video' : 'image',
       isGif: item.type === 'gif',
       isQuote,
       quoteAuthor,
       quoteId,
-      thumbnail: thumb,
+      thumbnail: safeThumb,
       width: Number(item.width) || null,
       height: Number(item.height) || null,
       mediaKey,
@@ -236,7 +368,7 @@ async function fetchTwitterFromFx(tweetId) {
   if (!resp.ok) {
     throw new Error(`FxTwitter API 请求失败 (${resp.status})`);
   }
-  const data = await resp.json();
+  const data = await readResponseJsonWithLimit(resp, MAX_API_JSON_BYTES);
   if (!data?.tweet) {
     throw new Error(data?.message || data?.error || '未找到该推文');
   }
@@ -253,7 +385,7 @@ async function fetchTwitterFromFx(tweetId) {
 
   return {
     author,
-    postUrl: tweet.url || (author ? `https://x.com/${author}/status/${tweetId}` : `https://x.com/i/status/${tweetId}`),
+    postUrl: buildCanonicalTweetUrl(author, tweetId),
     items,
     sourceUsed: 'FxTwitter',
   };
@@ -265,25 +397,30 @@ function collectVxTweetMedia(data, targetList, seenKeys, isQuote = false) {
   const quoteId = isQuote ? String(data.tweetID || '') : '';
 
   for (const m of list) {
+    if (targetList.length >= MAX_MEDIA_PER_POST) break;
     if (!m?.url) continue;
     const isVideo = m.type === 'video' || m.type === 'gif';
     const finalUrl = isVideo ? cleanMediaUrl(m.url) : toTwitterOrigUrl(m.url);
-    if (!finalUrl) continue;
+    if (!isAllowedMediaUrl(finalUrl, 'twitter')) continue;
 
     const mediaKey = buildMediaKey('twitter', finalUrl);
     if (seenKeys.has(mediaKey)) continue;
     seenKeys.add(mediaKey);
 
-    const thumb = isVideo ? cleanMediaUrl(m.thumbnail_url || '') || null : null;
+    const rawThumb = isVideo ? cleanMediaUrl(m.thumbnail_url || '') : '';
+    const safeThumb = rawThumb && isAllowedMediaUrl(rawThumb, 'twitter') ? rawThumb : null;
+    const rawPreview = isVideo ? safeThumb : toTwitterPreviewUrl(m.url);
+    const safePreview = rawPreview && isAllowedMediaUrl(rawPreview, 'twitter') ? rawPreview : null;
+
     targetList.push({
       url: finalUrl,
-      previewUrl: isVideo ? thumb : toTwitterPreviewUrl(m.url),
+      previewUrl: safePreview,
       type: isVideo ? 'video' : 'image',
       isGif: m.type === 'gif',
       isQuote,
       quoteAuthor,
       quoteId,
-      thumbnail: thumb,
+      thumbnail: safeThumb,
       width: Number(m.size?.width) || null,
       height: Number(m.size?.height) || null,
       mediaKey,
@@ -296,7 +433,7 @@ async function fetchTwitterFromVx(tweetId) {
   if (!resp.ok) {
     throw new Error(`VxTwitter API 请求失败 (${resp.status})`);
   }
-  const data = await resp.json();
+  const data = await readResponseJsonWithLimit(resp, MAX_API_JSON_BYTES);
   if (!data || data.error) {
     throw new Error(data?.error || '未找到该推文');
   }
@@ -312,7 +449,7 @@ async function fetchTwitterFromVx(tweetId) {
 
   return {
     author,
-    postUrl: data.tweetURL || (author ? `https://x.com/${author}/status/${tweetId}` : `https://x.com/i/status/${tweetId}`),
+    postUrl: buildCanonicalTweetUrl(author, tweetId),
     items,
     sourceUsed: 'VxTwitter',
   };
@@ -348,7 +485,7 @@ async function parseTwitter(url) {
     if (item.isQuote) {
       quoteIdx += 1;
       const qAuthor = sanitizeFilenamePart(item.quoteAuthor || 'quote', 'quote');
-      const qId = item.quoteId || tweetId;
+      const qId = /^\d+$/.test(item.quoteId) ? item.quoteId : tweetId;
       filename = `${qAuthor}_${qId}_q${quoteIdx}.${ext}`;
     } else {
       mainIdx += 1;
@@ -357,7 +494,7 @@ async function parseTwitter(url) {
 
     return {
       url: item.url,
-      previewUrl: item.previewUrl || item.thumbnail || item.url,
+      previewUrl: item.previewUrl || item.thumbnail || (item.type === 'image' ? item.url : null),
       filename,
       subDir: 'X',
       type: item.type,
@@ -628,8 +765,10 @@ async function parseInstagram(url) {
 
   const addMedia = ({ url: rawUrl, type, thumbnail, width, height, explicitId }) => {
     const clean = cleanMediaUrl(rawUrl);
-    if (!clean) return;
-    const cleanThumb = thumbnail ? cleanMediaUrl(thumbnail) : null;
+    if (!isAllowedMediaUrl(clean, 'instagram')) return;
+
+    const rawThumb = thumbnail ? cleanMediaUrl(thumbnail) : null;
+    const cleanThumb = rawThumb && isAllowedMediaUrl(rawThumb, 'instagram') ? rawThumb : null;
     const mediaKey = buildMediaKey('instagram', clean, explicitId);
     const score = (width || 0) * (height || 1);
 
@@ -653,6 +792,7 @@ async function parseInstagram(url) {
       return;
     }
 
+    if (mediaMap.size >= MAX_MEDIA_PER_POST) return;
     mediaMap.set(mediaKey, {
       url: clean,
       type,
@@ -664,6 +804,7 @@ async function parseInstagram(url) {
   };
 
   const isDone = () =>
+    mediaMap.size >= MAX_MEDIA_PER_POST ||
     (hasCarousel && mediaMap.size >= 2) ||
     (singleConclusive && mediaMap.size >= 1);
 
@@ -700,7 +841,7 @@ async function parseInstagram(url) {
         }
       );
       if (resp.ok) {
-        const data = await resp.json();
+        const data = await readResponseJsonWithLimit(resp, MAX_API_JSON_BYTES);
         const items = Array.isArray(data?.items) ? data.items : [];
         for (const item of items) {
           if (!author) author = igExtractAuthor(item);
@@ -724,7 +865,7 @@ async function parseInstagram(url) {
       25000
     );
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return resp.text();
+    return readResponseTextWithLimit(resp, MAX_IG_HTML_BYTES);
   };
 
   // 策略 2: 帖子 HTML 内嵌 JSON
@@ -769,8 +910,10 @@ async function parseInstagram(url) {
       const ogUrl = og && (og[1] || og[2]);
       if (ogUrl) {
         addMedia({ url: ogUrl, type: 'image', thumbnail: null, width: null, height: null, explicitId: null });
-        sourceUsed = 'OG 封面兜底';
-        isFallbackCover = true;
+        if (mediaMap.size > 0) {
+          sourceUsed = 'OG 封面兜底';
+          isFallbackCover = true;
+        }
       }
     } catch { /* ignore */ }
   }

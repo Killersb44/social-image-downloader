@@ -6,9 +6,15 @@ import {
   stripSortPrefix,
   buildSortedFilename,
 } from './similarity.js';
+import {
+  copyFileToDirectorySafe,
+  executeTwoPhaseRename,
+} from './fs-ops.js';
 
 const IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|bmp|avif)$/i;
 const QUARANTINE_DIR_NAME = '_重复待删';
+const MAX_SCAN_IMAGES = 3000;
+const MAX_SINGLE_IMAGE_BYTES = 50 * 1024 * 1024; // 单张超过 50 MiB 跳过防内存溢出
 const CLUSTER_PALETTE = ['#ff7eb6', '#66c2ff', '#f0b44c', '#5ee2a5', '#b794ff', '#ff9e7d', '#4dd0e1'];
 
 // DOM refs
@@ -66,13 +72,15 @@ const ctx4x4 = canvas4x4.getContext('2d', { willReadFrequently: true });
 
 // === State ===
 let rootDirHandle = null;
-let scannedItems = []; // [{ id, name, relDir, dirHandle, fileHandle, size, width, height, sha256, pHash, dHash, colorSig, objectUrl }]
+let scannedItems = [];
 let skippedVideos = 0;
+let skippedOversized = 0;
+let hitScanCap = false;
 let analysis = null;
-let currentView = 'groups'; // 'groups' | 'order'
+let currentView = 'groups';
 let currentThreshold = 84;
 let selectedIds = new Set();
-let lastUndoBatch = null; // [{ dirHandle, currentName, prevName }]
+let lastUndoBatch = null;
 let isBusy = false;
 let deleteConfirmTimer = null;
 
@@ -160,12 +168,18 @@ function setControlsDisabled(disabled) {
 
 async function collectFilesFromDirectory(dirHandle, relDir, recursive, outList) {
   for await (const [name, handle] of dirHandle.entries()) {
+    if (outList.length >= MAX_SCAN_IMAGES) {
+      hitScanCap = true;
+      return;
+    }
     if (handle.kind === 'directory') {
       if (!recursive) continue;
       if (name === QUARANTINE_DIR_NAME || name.startsWith('.')) continue;
       const nextRel = relDir ? `${relDir}/${name}` : name;
       await collectFilesFromDirectory(handle, nextRel, true, outList);
+      if (hitScanCap) return;
     } else if (handle.kind === 'file') {
+      if (name.startsWith('__sidl_tmp_')) continue;
       if (IMAGE_EXT_RE.test(name)) {
         outList.push({ name, relDir, dirHandle, fileHandle: handle });
       } else if (/\.(?:mp4|mov|webm|mkv)$/i.test(name)) {
@@ -177,6 +191,11 @@ async function collectFilesFromDirectory(dirHandle, relDir, recursive, outList) 
 
 async function fingerprintFileEntry(entry, idSeq) {
   const file = await entry.fileHandle.getFile();
+  if (file.size > MAX_SINGLE_IMAGE_BYTES) {
+    skippedOversized += 1;
+    return null;
+  }
+
   const buf = await file.arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', buf);
   const sha256 = bufferToHex(digest);
@@ -228,6 +247,8 @@ async function scanSelectedFolder() {
   scannedItems = [];
   selectedIds.clear();
   skippedVideos = 0;
+  skippedOversized = 0;
+  hitScanCap = false;
 
   try {
     setProgress(`正在遍历目录「${rootDirHandle.name}」...`, 0, 0);
@@ -251,12 +272,11 @@ async function scanSelectedFolder() {
     for (let i = 0; i < total; i += 1) {
       if (i % 6 === 0 || i === total - 1) {
         setProgress(`正在提取视觉指纹（${fileEntries[i].name}）...`, i + 1, total);
-        // 让出主线程保持进度条流畅渲染
         await new Promise((r) => setTimeout(r, 0));
       }
       try {
         const item = await fingerprintFileEntry(fileEntries[i], i + 1);
-        results.push(item);
+        if (item) results.push(item);
       } catch {
         failedCount += 1;
       }
@@ -273,8 +293,13 @@ async function scanSelectedFolder() {
     controlsBar.classList.remove('hidden');
     rescanBtn.classList.remove('hidden');
 
-    if (failedCount > 0) {
-      showBanner(`扫描完成：成功读取 ${results.length} 张图片，${failedCount} 张损坏或无法解码已跳过`, 'warning');
+    const notices = [];
+    if (hitScanCap) notices.push(`目录图片超过上限，已加载前 ${MAX_SCAN_IMAGES} 张（建议按分类子目录分批整理）`);
+    if (skippedOversized > 0) notices.push(`跳过 ${skippedOversized} 张超过 50MB 的超大图片`);
+    if (failedCount > 0) notices.push(`${failedCount} 张损坏或无法解码已跳过`);
+
+    if (notices.length > 0) {
+      showBanner(`扫描完成（共分析 ${results.length} 张）：${notices.join('；')}`, 'warning');
     } else {
       showBanner(`扫描完成：共分析 ${results.length} 张图片`, 'success');
     }
@@ -548,8 +573,12 @@ function renderOrderView() {
       )
     );
   }
-  grid.appendChild(frag);
+  grid.appendChild(gridFragOrEmpty(frag));
   orderView.appendChild(grid);
+}
+
+function gridFragOrEmpty(frag) {
+  return frag;
 }
 
 function renderCurrentView() {
@@ -562,74 +591,7 @@ function renderCurrentView() {
   else renderOrderView();
 }
 
-// === Safe Local File Operations ===
-
-async function safeRenameInDirectory(dirHandle, oldName, newName) {
-  if (oldName === newName) return;
-  const oldHandle = await dirHandle.getFileHandle(oldName);
-
-  // 优先尝试原生 move()，不支持时回退到字节校验复制+删除
-  if (typeof oldHandle.move === 'function') {
-    try {
-      await oldHandle.move(newName);
-      return;
-    } catch { /* fallback to verified copy+delete */ }
-  }
-
-  const srcFile = await oldHandle.getFile();
-  const srcBytes = await srcFile.arrayBuffer();
-  const newHandle = await dirHandle.getFileHandle(newName, { create: true });
-  const writable = await newHandle.createWritable();
-  try {
-    await writable.write(srcBytes);
-    await writable.close();
-  } catch (err) {
-    try { await writable.abort(); } catch { /* ignore */ }
-    throw err;
-  }
-
-  const verifyFile = await newHandle.getFile();
-  if (verifyFile.size !== srcBytes.byteLength) {
-    throw new Error(`重命名校验失败：${oldName} -> ${newName}`);
-  }
-  await dirHandle.removeEntry(oldName);
-}
-
-async function copyFileToDirectory(srcHandle, targetDirHandle, targetName) {
-  const srcFile = await srcHandle.getFile();
-  const bytes = await srcFile.arrayBuffer();
-
-  // 目标目录如已有同名文件，自动追加数字后缀防覆盖
-  let finalName = targetName;
-  const dotIdx = targetName.lastIndexOf('.');
-  const stem = dotIdx > 0 ? targetName.slice(0, dotIdx) : targetName;
-  const ext = dotIdx > 0 ? targetName.slice(dotIdx) : '';
-
-  for (let suffix = 1; suffix < 999; suffix += 1) {
-    try {
-      await targetDirHandle.getFileHandle(finalName);
-      finalName = `${stem}_${suffix}${ext}`;
-    } catch {
-      break;
-    }
-  }
-
-  const destHandle = await targetDirHandle.getFileHandle(finalName, { create: true });
-  const writable = await destHandle.createWritable();
-  try {
-    await writable.write(bytes);
-    await writable.close();
-  } catch (err) {
-    try { await writable.abort(); } catch { /* ignore */ }
-    throw err;
-  }
-
-  const verify = await destHandle.getFile();
-  if (verify.size !== bytes.byteLength) {
-    throw new Error(`移动校验失败：${targetName}`);
-  }
-  return finalName;
-}
+// === Local File Operations (Partial-Failure Consistent & Rollback-Safe) ===
 
 async function quarantineSelectedFiles() {
   if (!rootDirHandle || selectedIds.size === 0 || isBusy) return;
@@ -637,33 +599,51 @@ async function quarantineSelectedFiles() {
   if (targets.length === 0) return;
 
   setControlsDisabled(true);
+  const succeededIds = new Set();
+  let failedItem = null;
+  let failedReason = '';
+
   try {
     const qDir = await rootDirHandle.getDirectoryHandle(QUARANTINE_DIR_NAME, { create: true });
-    let moved = 0;
 
     for (let i = 0; i < targets.length; i += 1) {
       const item = targets[i];
       setProgress(`正在移入「${QUARANTINE_DIR_NAME}」：${item.name}`, i + 1, targets.length);
-      const targetName = item.relDir ? `${item.relDir.replace(/[\\/]/g, '_')}__${item.name}` : item.name;
-      await copyFileToDirectory(item.fileHandle, qDir, targetName);
-      await item.dirHandle.removeEntry(item.name);
-      if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
-      moved += 1;
+      try {
+        const targetName = item.relDir ? `${item.relDir.replace(/[\\/]/g, '_')}__${item.name}` : item.name;
+        await copyFileToDirectorySafe(item.fileHandle, qDir, targetName);
+        await item.dirHandle.removeEntry(item.name);
+        if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+        succeededIds.add(item.id);
+      } catch (err) {
+        failedItem = item;
+        failedReason = err.message;
+        break;
+      }
     }
-
-    const removedIds = new Set(targets.map((t) => t.id));
-    scannedItems = scannedItems.filter((it) => !removedIds.has(it.id));
-    selectedIds.clear();
-    lastUndoBatch = null;
+  } catch (err) {
+    failedReason = err.message;
+  } finally {
+    if (succeededIds.size > 0) {
+      scannedItems = scannedItems.filter((it) => !succeededIds.has(it.id));
+      succeededIds.forEach((id) => selectedIds.delete(id));
+      lastUndoBatch = null;
+    }
     hideProgress();
     recomputeAndRender();
-    showBanner(`已安全移动 ${moved} 张图片到「${rootDirHandle.name}/${QUARANTINE_DIR_NAME}/」，随时可找回或统一清空`, 'success');
-  } catch (err) {
-    hideProgress();
-    showBanner(`移动失败：${err.message}`, 'error');
-  } finally {
     setControlsDisabled(false);
     updateSelectionButtons();
+  }
+
+  if (!failedItem && !failedReason) {
+    showBanner(`已安全移动 ${succeededIds.size} 张图片到「${rootDirHandle.name}/${QUARANTINE_DIR_NAME}/」，随时可找回或统一清空`, 'success');
+  } else {
+    const remaining = targets.length - succeededIds.size;
+    const atLabel = failedItem ? `在第 ${succeededIds.size + 1} 项「${failedItem.name}」处中断：` : '操作失败：';
+    showBanner(
+      `${atLabel}已成功移入 ${succeededIds.size} 项，剩余 ${remaining} 项保持原位未改动（原因：${failedReason}）`,
+      succeededIds.size > 0 ? 'warning' : 'error'
+    );
   }
 }
 
@@ -673,61 +653,45 @@ async function permanentlyDeleteSelectedFiles() {
   if (targets.length === 0) return;
 
   setControlsDisabled(true);
+  const succeededIds = new Set();
+  let failedItem = null;
+  let failedReason = '';
+
   try {
-    let deleted = 0;
     for (let i = 0; i < targets.length; i += 1) {
       const item = targets[i];
       setProgress(`正在永久删除：${item.name}`, i + 1, targets.length);
-      await item.dirHandle.removeEntry(item.name);
-      if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
-      deleted += 1;
+      try {
+        await item.dirHandle.removeEntry(item.name);
+        if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+        succeededIds.add(item.id);
+      } catch (err) {
+        failedItem = item;
+        failedReason = err.message;
+        break;
+      }
     }
-
-    const removedIds = new Set(targets.map((t) => t.id));
-    scannedItems = scannedItems.filter((it) => !removedIds.has(it.id));
-    selectedIds.clear();
-    lastUndoBatch = null;
+  } finally {
+    if (succeededIds.size > 0) {
+      scannedItems = scannedItems.filter((it) => !succeededIds.has(it.id));
+      succeededIds.forEach((id) => selectedIds.delete(id));
+      lastUndoBatch = null;
+    }
     hideProgress();
     recomputeAndRender();
-    showBanner(`已永久删除 ${deleted} 张图片`, 'success');
-  } catch (err) {
-    hideProgress();
-    showBanner(`删除失败：${err.message}`, 'error');
-  } finally {
     setControlsDisabled(false);
     updateSelectionButtons();
   }
-}
 
-/**
- * 两阶段安全批量重命名（先统一改为临时名避免目标名互相碰撞，再改为最终名）
- */
-async function executeTwoPhaseRename(plan) {
-  const changing = plan.filter((p) => p.oldName !== p.newName);
-  if (changing.length === 0) return [];
-
-  const stamp = Date.now().toString(36);
-  const staged = [];
-
-  for (let i = 0; i < changing.length; i += 1) {
-    const p = changing[i];
-    const tmpName = `__sidl_tmp_${stamp}_${i}_${stripSortPrefix(p.oldName)}`;
-    setProgress(`准备重命名 (${i + 1}/${changing.length})...`, i + 1, changing.length * 2);
-    await safeRenameInDirectory(p.dirHandle, p.oldName, tmpName);
-    staged.push({ ...p, tmpName });
+  if (!failedItem && !failedReason) {
+    showBanner(`已永久删除 ${succeededIds.size} 张图片`, 'success');
+  } else {
+    const remaining = targets.length - succeededIds.size;
+    showBanner(
+      `在第 ${succeededIds.size + 1} 项「${failedItem?.name || ''}」处中断：已删除 ${succeededIds.size} 项，剩余 ${remaining} 项未删除（原因：${failedReason}）`,
+      succeededIds.size > 0 ? 'warning' : 'error'
+    );
   }
-
-  const completed = [];
-  for (let i = 0; i < staged.length; i += 1) {
-    const p = staged[i];
-    setProgress(`写入新文件名 (${i + 1}/${staged.length})：${p.newName}`, changing.length + i + 1, changing.length * 2);
-    await safeRenameInDirectory(p.dirHandle, p.tmpName, p.newName);
-    p.item.name = p.newName;
-    p.item.fileHandle = await p.dirHandle.getFileHandle(p.newName);
-    completed.push({ item: p.item, dirHandle: p.dirHandle, currentName: p.newName, prevName: p.oldName });
-  }
-
-  return completed;
 }
 
 async function applySimilaritySortToFolder() {
@@ -735,7 +699,6 @@ async function applySimilaritySortToFolder() {
   setControlsDisabled(true);
 
   try {
-    // 按所在文件夹分别生成连贯序号，绝不跨分类文件夹移动文件
     const byDir = new Map();
     for (const entry of analysis.ordered) {
       const dirKey = entry.item.relDir || '__root__';
@@ -780,7 +743,7 @@ async function applySimilaritySortToFolder() {
       }
     }
 
-    const completed = await executeTwoPhaseRename(plan);
+    const completed = await executeTwoPhaseRename(plan, setProgress);
     hideProgress();
 
     if (completed.length === 0) {
@@ -795,6 +758,7 @@ async function applySimilaritySortToFolder() {
     }
   } catch (err) {
     hideProgress();
+    recomputeAndRender();
     showBanner(`写入排序失败：${err.message}`, 'error');
   } finally {
     setControlsDisabled(false);
@@ -812,13 +776,14 @@ async function undoLastRename() {
       oldName: r.currentName,
       newName: r.prevName,
     }));
-    const restored = await executeTwoPhaseRename(plan);
+    const restored = await executeTwoPhaseRename(plan, setProgress);
     lastUndoBatch = null;
     hideProgress();
     recomputeAndRender();
     showBanner(`已撤销上次排序，恢复 ${restored.length} 个文件名`, 'success');
   } catch (err) {
     hideProgress();
+    recomputeAndRender();
     showBanner(`撤销失败：${err.message}`, 'error');
   } finally {
     setControlsDisabled(false);
@@ -858,7 +823,7 @@ async function stripAllSortPrefixes() {
       plan.push({ item, dirHandle: item.dirHandle, oldName: item.name, newName: targetName });
     }
 
-    const completed = await executeTwoPhaseRename(plan);
+    const completed = await executeTwoPhaseRename(plan, setProgress);
     hideProgress();
     if (completed.length === 0) {
       showBanner('当前文件夹中没有带 S001_01_ 排序前缀的图片', 'info');
@@ -869,6 +834,7 @@ async function stripAllSortPrefixes() {
     }
   } catch (err) {
     hideProgress();
+    recomputeAndRender();
     showBanner(`清除前缀失败：${err.message}`, 'error');
   } finally {
     setControlsDisabled(false);
